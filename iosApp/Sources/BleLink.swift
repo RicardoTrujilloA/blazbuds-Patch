@@ -178,25 +178,59 @@ final class BleLink: NSObject, BudsWire, CBPeripheralDelegate {
         use(service)
     }
 
-    /// Diagnostic only: where a 7777 part is writable, asks it for the QuickBuds handshake and logs whatever comes back,
-    /// for up to 3 seconds. Nothing is routed from it; [finish] runs afterwards, as the link failed before.
+    /// Hybrid experiment: try harder on unknown channels (especially 7777…).
+    /// Sends several known handshakes, keeps notify longer, and logs every reply.
+    /// Still not real control — only diagnostic / forced probing.
     private func probeUnknownChannel(then finish: @escaping () -> Void) {
         let parts = (peripheral.services ?? []).flatMap { $0.characteristics ?? [] }
-        guard let part = parts.first(where: { Routes.full($0.uuid).hasPrefix("77777777") && ($0.properties.contains(.write) || $0.properties.contains(.writeWithoutResponse)) }) else {
+
+        // Prefer the classic 7777… characteristic, otherwise any writable+notify proprietary-looking one.
+        let candidate = parts.first(where: {
+            Routes.full($0.uuid).hasPrefix("77777777") &&
+            ($0.properties.contains(.write) || $0.properties.contains(.writeWithoutResponse))
+        }) ?? parts.first(where: {
+            ($0.properties.contains(.write) || $0.properties.contains(.writeWithoutResponse)) &&
+            ($0.properties.contains(.notify) || $0.properties.contains(.indicate)) &&
+            !Routes.full($0.uuid).hasPrefix("0000") // skip standard 16-bit UUIDs
+        })
+
+        guard let part = candidate else {
+            note("probe: no suitable characteristic found")
             finish()
             return
         }
+
         probe = part
         probeFinish = finish
-        note("probe: \(Routes.full(part.uuid)) [\(Routes.describe(part.properties))], asking for the handshake")
+        note("probe: \(Routes.full(part.uuid)) [\(Routes.describe(part.properties))], starting aggressive probe")
+
         if part.properties.contains(.notify) || part.properties.contains(.indicate) {
             peripheral.setNotifyValue(true, for: part)
         }
+
         let type: CBCharacteristicWriteType = part.properties.contains(.writeWithoutResponse) ? .withoutResponse : .withResponse
-        peripheral.writeValue(Data([0xAA, 0x07, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00]), for: part, type: type)
-        owner?.queue.asyncAfter(deadline: .now() + 3) { [self] in
+
+        // Several handshakes / probes that appear in Melody / similar chips
+        let packets: [Data] = [
+            Data([0xAA, 0x07, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00]), // original
+            Data([0xAA, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]), // short query
+            Data([0x01, 0x00]),                                           // minimal
+            Data([0xAA, 0x10, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00]), // variant
+            Data([0x55, 0xAA, 0x01, 0x00]),                               // another common pattern
+        ]
+
+        for (i, packet) in packets.enumerated() {
+            owner?.queue.asyncAfter(deadline: .now() + Double(i) * 0.35) { [self] in
+                guard probe != nil else { return }
+                note("probe write #\(i+1): \(Routes.hex(packet, limit: 20))")
+                peripheral.writeValue(packet, for: part, type: type)
+            }
+        }
+
+        // Give it more time to answer
+        owner?.queue.asyncAfter(deadline: .now() + 5.5) { [self] in
             guard probe != nil else { return }
-            note("probe: no reply in 3 s")
+            note("probe: no useful reply in 5.5 s")
             endProbe()
         }
     }
