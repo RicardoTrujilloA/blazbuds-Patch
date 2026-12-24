@@ -58,12 +58,12 @@ class IosPlatform(private val bridge: BluetoothBridge) : Platform {
             .map { (id, name, route) -> Device(name, id, connected = true) to route }
             // Found only through Fast Pair, which many devices offer, or seen over Bluetooth LE by a name alone:
             // listed when the app knows them by name.
-            // Melody earbuds (OnePlus, OPPO, realme) speak over classic Bluetooth, which iOS doesn't open for apps. Seen only
-            // through Fast Pair or a scan, they can't be controlled here, so they aren't listed as connected and controllable.
+            // Hybrid experiment: allow Melody (realme/OnePlus/OPPO) to appear even when only seen via
+            // fastpair/scan so the BLE probe on 7777… can run. Full control is still unlikely.
             .filter { (device, route) ->
                 val model = Catalog.model(device)
-                if (model.family == Family.Melody && (route == "fastpair" || route == "scan")) false
-                else (route != "fastpair" && route != "scan") || model.support != Support.Basic
+                // Previously blocked Melody + fastpair/scan. Now we let them through for probing.
+                (route != "fastpair" && route != "scan") || model.support != Support.Basic || model.family == Family.Melody
             }
             .map { it.first }
     }
