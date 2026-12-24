@@ -26,6 +26,10 @@ final class BleLink: NSObject, BudsWire, CBPeripheralDelegate {
     /// What was chosen and the first replies, for the Bluetooth check.
     private(set) var summary: [String] = []
 
+    /// Diagnostic only: the 7777 part being asked for its handshake, and what to do once that is over.
+    private var probe: CBCharacteristic?
+    private var probeFinish: (() -> Void)?
+
     init(peripheral: CBPeripheral, pipe: BudsPipe, owner: Bluetooth) {
         self.peripheral = peripheral
         self.pipe = pipe
@@ -160,7 +164,10 @@ final class BleLink: NSObject, BudsWire, CBPeripheralDelegate {
                 note("Soundcore's parts are in service \(Routes.full(service.uuid))")
                 use(service)
             } else if searching == 0 && writer == nil {
-                fail("\(name) has no control service the app knows, nor Soundcore's 7777 and 8888")
+                owner?.markNoRoute(peripheral.identifier)
+                probeUnknownChannel { [self] in
+                    self.fail("\(name) has no control service the app knows, nor Soundcore's 7777 and 8888")
+                }
             }
             return
         }
@@ -169,6 +176,38 @@ final class BleLink: NSObject, BudsWire, CBPeripheralDelegate {
             return
         }
         use(service)
+    }
+
+    /// Diagnostic only: where a 7777 part is writable, asks it for the QuickBuds handshake and logs whatever comes back,
+    /// for up to 3 seconds. Nothing is routed from it; [finish] runs afterwards, as the link failed before.
+    private func probeUnknownChannel(then finish: @escaping () -> Void) {
+        let parts = (peripheral.services ?? []).flatMap { $0.characteristics ?? [] }
+        guard let part = parts.first(where: { Routes.full($0.uuid).hasPrefix("77777777") && ($0.properties.contains(.write) || $0.properties.contains(.writeWithoutResponse)) }) else {
+            finish()
+            return
+        }
+        probe = part
+        probeFinish = finish
+        note("probe: \(Routes.full(part.uuid)) [\(Routes.describe(part.properties))], asking for the handshake")
+        if part.properties.contains(.notify) || part.properties.contains(.indicate) {
+            peripheral.setNotifyValue(true, for: part)
+        }
+        let type: CBCharacteristicWriteType = part.properties.contains(.writeWithoutResponse) ? .withoutResponse : .withResponse
+        peripheral.writeValue(Data([0xAA, 0x07, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00]), for: part, type: type)
+        owner?.queue.asyncAfter(deadline: .now() + 3) { [self] in
+            guard probe != nil else { return }
+            note("probe: no reply in 3 s")
+            endProbe()
+        }
+    }
+
+    private func endProbe() {
+        guard let part = probe else { return }
+        probe = nil
+        if part.isNotifying { peripheral.setNotifyValue(false, for: part) }
+        let finish = probeFinish
+        probeFinish = nil
+        finish?()
     }
 
     /// Takes the write and notify parts of [service] and starts listening.
@@ -211,6 +250,11 @@ final class BleLink: NSObject, BudsWire, CBPeripheralDelegate {
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
+        if characteristic === probe, error == nil, let value = characteristic.value, !value.isEmpty {
+            note("probe reply: \(Routes.hex(value, limit: 24))")
+            endProbe()
+            return
+        }
         guard !done, characteristic === reader, error == nil, let value = characteristic.value, !value.isEmpty else { return }
         if replies < 3 {
             replies += 1
