@@ -36,6 +36,11 @@ final class Bluetooth: NSObject, BluetoothBridge, CBCentralManagerDelegate {
     /// Remembered earbuds with a connect waiting inside iOS.
     private var pending = Set<UUID>()
 
+    /// Earbuds whose control service this app doesn't know, and when to try them again. Until then a link to them
+    /// fails at once, instead of connecting and listing their services again on every sighting.
+    private var noRoute: [UUID: Date] = [:]
+    private static let noRouteWait: TimeInterval = 120
+
     /// Earbuds seen advertising lately.
     private var nearby: [UUID: Sighting] = [:]
     private struct Sighting {
@@ -125,6 +130,10 @@ final class Bluetooth: NSObject, BluetoothBridge, CBCentralManagerDelegate {
             }
             guard let uuid = UUID(uuidString: id), let peripheral = central.retrievePeripherals(withIdentifiers: [uuid]).first else {
                 pipe.failed(reason: "The iPhone doesn't know these earbuds now", busy: false)
+                return
+            }
+            if let until = noRoute[uuid], until > Date() {
+                pipe.failed(reason: "These earbuds have no control service this app knows on iPhone", busy: false)
                 return
             }
             // A link left from before steps aside; the connection itself stays, so the new one starts at once.
@@ -286,6 +295,11 @@ final class Bluetooth: NSObject, BluetoothBridge, CBCentralManagerDelegate {
     }
 
     func link(for id: UUID) -> BleLink? { links[id] }
+
+    /// A link found no control service on these earbuds: they wait before the next try.
+    func markNoRoute(_ id: UUID) {
+        noRoute[id] = Date().addingTimeInterval(Bluetooth.noRouteWait)
+    }
 
     func forget(_ link: BleLink) {
         if links[link.peripheral.identifier] === link { links[link.peripheral.identifier] = nil }
